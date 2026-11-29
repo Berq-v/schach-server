@@ -1,0 +1,11 @@
+Schach-Server
+=============
+Dieser kleine Server verbindet Freunde in der Schach-App (Freundesliste, Herausforderungen, Züge, Chat).
+Er speichert nichts dauerhaft und braucht keine zusätzlichen Pakete.
+
+Auf Render:
+  Build Command:  npm install
+  Start Command:  node server.js
+  Instance Type:  Free
+
+Test: Öffne die Adresse von Render im Browser. Dort sollte stehen: "Schach-Server läuft ✓".
