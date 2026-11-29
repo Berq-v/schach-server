@@ -86,6 +86,7 @@ const songPath = (n, id) => 'songs/' + n + '/' + id + '.bin';
 const gamePath = id => 'games/' + id + '.json';
 const trnPath = id => 'trn/' + id + '.json';
 const idxPath = fid => 'idx/' + fid + '.json';
+const chatPath = (a, b) => 'chats/' + [a, b].sort().join('_') + '.json';
 let ghQueue = Promise.resolve();
 function ghSerial(fn) { const p = ghQueue.then(fn); ghQueue = p.catch(() => {}); return p; }
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -345,7 +346,7 @@ async function api(req, res, url) {
 
 
   // ---------- Fernschach & Turniere ----------
-  if (p === '/api/fern' || p.startsWith('/api/fern/') || p.startsWith('/api/trn') || p.startsWith('/api/push/')) {
+  if (p === '/api/fern' || p.startsWith('/api/fern/') || p.startsWith('/api/trn') || p.startsWith('/api/push/') || p === '/api/chats' || p.startsWith('/api/chat/')) {
     const me = await withUser((u, rec) => ({ fid: fidOfRec(rec), name: nameOfRec(rec), av: avOfRec(rec), rec }));
     if (res.writableEnded) return;
     if (p === '/api/push/key') return send(res, 200, { ok: true, key: (await vapid()).pub });
@@ -368,6 +369,67 @@ async function api(req, res, url) {
     }
     if (p === '/api/push/test' && req.method === 'POST') { await pushTo(me.fid, { title: 'Schach', body: 'Benachrichtigungen funktionieren ✓', tag: 'test', url: './#design' }); return send(res, 200, { ok: true }); }
 
+
+    // ---------- Chat mit Freunden ----------
+    if (p === '/api/chats' && req.method === 'GET') {
+      const out = [];
+      for (const fid of (ix.chats || []).slice(0, 60)) {
+        const c = await docLock(chatPath(me.fid, fid), d => loadDoc(d));
+        if (!c || !c.msgs.length) continue;
+        const ox = await idxGet(fid);
+        const rd = (c.read && c.read[me.fid]) || 0;
+        out.push({ fid, name: (ox && ox.name) || 'Freund', av: (ox && ox.av) || null, last: c.msgs[c.msgs.length - 1], unread: c.msgs.filter(m => m.f !== me.fid && m.ts > rd).length, upd: c.msgs[c.msgs.length - 1].ts });
+      }
+      out.sort((a, b) => b.upd - a.upd);
+      return send(res, 200, { ok: true, chats: out });
+    }
+    const cm = p.match(/^\/api\/chat\/([A-Z0-9]{8})(\/read)?$/);
+    if (cm) {
+      const to = cm[1];
+      if (to === me.fid) return send(res, 400, { err: 'self', msg: 'Mit dir selbst chatten geht nicht 😄' });
+      if (req.method === 'GET') {
+        const c = await docLock(chatPath(me.fid, to), d => loadDoc(d));
+        const since = +url.searchParams.get('since') || 0;
+        const msgs = c ? c.msgs.filter(m => m.ts > since).slice(-150) : [];
+        return send(res, 200, { ok: true, msgs, read: c && c.read || {} });
+      }
+      if (req.method === 'POST' && cm[2]) {
+        const b = await readJSON(req, 1024);
+        let changed = false;
+        await docLock(chatPath(me.fid, to), async d => { const c = await loadDoc(d); if (!c) return; c.read = c.read || {}; const ts = Math.min(+b.ts || Date.now(), Date.now()); if ((c.read[me.fid] || 0) < ts) { c.read[me.fid] = ts; changed = true; saveSoon(d, 4000); } });
+        if (changed) relayNote(to, { k: 'chatread', from: me.fid });
+        return send(res, 200, { ok: true });
+      }
+      if (req.method === 'POST') {
+        const b = await readJSON(req, 8192);
+        const ox = await idxGet(to);
+        if (!ox || !ox.u) return send(res, 404, { err: 'noacct', msg: 'Dein Freund braucht auch ein Konto, damit ihr chatten könnt.' });
+        const k = ['t', 'g'].includes(b.k) ? b.k : 't';
+        const msg = { id: newId(), f: me.fid, ts: Date.now(), k };
+        if (k === 't') { msg.tx = String(b.tx || '').replace(/[\u0000-\u0008\u000b-\u001f]/g, '').trim().slice(0, 1000); if (!msg.tx) return send(res, 400, { err: 'empty', msg: 'Leere Nachricht.' }); }
+        else {
+          const g = b.g || {};
+          if (typeof g.m !== 'string' || g.m.length > 1200 || !/^[A-Za-z0-9_-]*$/.test(g.m)) return send(res, 400, { err: 'game', msg: 'Ungültige Partie.' });
+          msg.g = { w: String(g.w || 'Weiß').slice(0, 24), b: String(g.b || 'Schwarz').slice(0, 24), m: g.m, fb: /^[.pnbrqkPNBRQK]{64}$/.test(g.fb || '') ? g.fb : null,
+            o: g.o && typeof g.o === 'object' ? { t: String(g.o.t || '').slice(0, 40), w: g.o.w === 'w' || g.o.w === 'b' ? g.o.w : null, why: String(g.o.why || '').slice(0, 60) } : null, n: Math.min(999, +g.n || 0) };
+        }
+        let first = false;
+        await docLock(chatPath(me.fid, to), async d => {
+          const c = (await loadDoc(d)) || { a: [me.fid, to].sort()[0], b: [me.fid, to].sort()[1], msgs: [], read: {} };
+          if (!c.msgs.length) first = true;
+          c.msgs.push(msg); if (c.msgs.length > 400) c.msgs = c.msgs.slice(-400);
+          c.read = c.read || {}; c.read[me.fid] = msg.ts;
+          d.obj = c; saveSoon(d, first ? 300 : 2500);
+        });
+        if (first || !(ix.chats || []).includes(to)) {
+          await idxUpdate(me.fid, o => { o.chats = [to].concat((o.chats || []).filter(x => x !== to)).slice(0, 100); });
+          await idxUpdate(to, o => { if ((o.chats || [])[0] === me.fid) return false; o.chats = [me.fid].concat((o.chats || []).filter(x => x !== me.fid)).slice(0, 100); });
+        }
+        relayNote(to, { k: 'chat', from: me.fid });
+        if (!clients.has(to)) pushOnce(to, 'chat' + me.fid, 90000, { title: me.name, body: k === 't' ? msg.tx.slice(0, 120) : 'hat dir eine Partie geschickt ♟️', tag: 'chat-' + me.fid, url: './#chat/' + me.fid });
+        return send(res, 200, { ok: true, msg });
+      }
+    }
     if (p === '/api/fern' && req.method === 'GET') {
       const list = [];
       for (const id of ix.games.slice(0, 120)) { const g = await docLock(gamePath(id), d => loadDoc(d)); if (g) list.push(gameSummary(g, me.fid)); }
