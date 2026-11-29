@@ -77,44 +77,75 @@ async function ghDel(path, sha, msg) {
   if (!r.ok && r.status !== 404) throw ghErr(r, 'Löschen');
 }
 
-// Konten im Speicher zwischenspeichern; Schreiben pro Konto nacheinander, damit nichts verloren geht
-const users = new Map();   // name -> { rec, sha, dirty, timer, chain }
+// Dateien (Konten, Partien, Turniere, Indizes) im Speicher zwischenspeichern.
+// Pro Datei wird nacheinander gearbeitet, und alle Schreibzugriffe auf GitHub laufen über EINE Warteschlange
+// (sonst meldet GitHub bei gleichzeitigen Commits Konflikte).
+const docs = new Map();   // Pfad -> { obj, sha, loaded, dirty, timer, chain }
 const userPath = n => 'users/' + n + '.json';
 const songPath = (n, id) => 'songs/' + n + '/' + id + '.bin';
-function lock(n, fn) {
-  let u = users.get(n);
-  if (!u) { u = { rec: null, sha: null, loaded: false, chain: Promise.resolve() }; users.set(n, u); }
-  const p = u.chain.then(() => fn(u));
-  u.chain = p.catch(() => {});
+const gamePath = id => 'games/' + id + '.json';
+const trnPath = id => 'trn/' + id + '.json';
+const idxPath = fid => 'idx/' + fid + '.json';
+let ghQueue = Promise.resolve();
+function ghSerial(fn) { const p = ghQueue.then(fn); ghQueue = p.catch(() => {}); return p; }
+const wait = ms => new Promise(r => setTimeout(r, ms));
+function docLock(path, fn) {
+  let d = docs.get(path);
+  if (!d) { d = { path, obj: null, sha: null, loaded: false, chain: Promise.resolve() }; docs.set(path, d); }
+  const p = d.chain.then(() => fn(d));
+  d.chain = p.catch(() => {});
   return p;
 }
-async function load(u, n) {
-  if (u.loaded) return u.rec;
-  const f = await ghGet(userPath(n));
-  if (f) { u.rec = JSON.parse(f.buf.toString('utf8')); u.sha = f.sha; } else { u.rec = null; u.sha = null; }
-  u.loaded = true;
-  return u.rec;
+async function loadDoc(d) {
+  if (d.loaded) return d.obj;
+  const f = await ghGet(d.path);
+  if (f) { d.obj = JSON.parse(f.buf.toString('utf8')); d.sha = f.sha; } else { d.obj = null; d.sha = null; }
+  d.loaded = true;
+  return d.obj;
 }
-async function writeNow(u, n) {
-  clearTimeout(u.timer); u.timer = null;
-  if (!u.dirty) return;
-  u.dirty = false;
-  const buf = Buffer.from(JSON.stringify(u.rec));
-  try { u.sha = await ghPut(userPath(n), buf, u.sha, 'Konto ' + n); }
-  catch (e) {
-    if (e.status === 409 || e.status === 422) {           // jemand anders hat geschrieben -> neu holen und nochmal
-      const f = await ghGet(userPath(n)); u.sha = f ? f.sha : null;
-      u.sha = await ghPut(userPath(n), buf, u.sha, 'Konto ' + n);
-    } else { u.dirty = true; throw e; }
-  }
+async function writeDoc(d, msg) {
+  clearTimeout(d.timer); d.timer = null;
+  if (!d.dirty) return;
+  d.dirty = false;
+  const buf = Buffer.from(JSON.stringify(d.obj));
+  try {
+    await ghSerial(async () => {
+      for (let i = 0; ; i++) {
+        try { d.sha = await ghPut(d.path, buf, d.sha, msg || d.path); return; }
+        catch (e) {
+          if ((e.status === 409 || e.status === 422) && i < 3) { await wait(400 * (i + 1)); const f = await ghGet(d.path); d.sha = f ? f.sha : null; continue; }
+          throw e;
+        }
+      }
+    });
+  } catch (e) { d.dirty = true; throw e; }
 }
-function saveSoon(u, n) {
-  u.dirty = true;
-  if (!u.timer) u.timer = setTimeout(() => lock(n, uu => writeNow(uu, n)).catch(e => console.log('Speichern fehlgeschlagen:', e.message)), 1500);
+function saveSoon(d, ms) {
+  d.dirty = true;
+  if (!d.timer) d.timer = setTimeout(() => docLock(d.path, dd => writeDoc(dd)).catch(e => console.log('Speichern fehlgeschlagen:', d.path, e.message)), ms || 1500);
 }
 async function flushAll() {
-  await Promise.all([...users.entries()].filter(([, u]) => u.dirty).map(([n]) => lock(n, u => writeNow(u, n)).catch(() => {})));
+  await Promise.all([...docs.values()].filter(d => d.dirty).map(d => docLock(d.path, dd => writeDoc(dd)).catch(() => {})));
 }
+// kurze Schreibweise für Konten
+const lock = (n, fn) => docLock(userPath(n), d => fn(d));
+const load = d => loadDoc(d);
+const writeNow = d => writeDoc(d, 'Konto');
+const fidOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; return p && typeof p.fid === 'string' && ID_RE.test(p.fid) ? p.fid : null; };
+const nameOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; return String(p && p.name || rec.shown || rec.u || 'Spieler').slice(0, 18); };
+const avOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; const a = p && p.av; if (!a) return null; if (a.t === 'em') return { t: 'em', e: String(a.e || '').slice(0, 8), c: String(a.c || '').slice(0, 7) }; return null; };
+
+// Index pro Freundes-Code: welches Konto, welche Fernpartien/Turniere, Push-Abos
+async function idxUpdate(fid, fn) {
+  return docLock(idxPath(fid), async d => {
+    const o = (await loadDoc(d)) || { fid, u: null, games: [], trns: [], subs: [] };
+    o.games = o.games || []; o.trns = o.trns || []; o.subs = o.subs || [];
+    const ch = await fn(o);
+    if (ch !== false) { d.obj = o; d.dirty = true; await writeDoc(d, 'Index ' + fid); }
+    return o;
+  });
+}
+const idxGet = fid => docLock(idxPath(fid), d => loadDoc(d));
 
 // ---------- Passwörter & Anmelde-Schlüssel ----------
 function hashPw(pw, salt) {
@@ -142,6 +173,83 @@ function tooMany(key) {
   return ++t.n > 12;
 }
 setInterval(() => { const now = Date.now(); for (const [k, t] of tries) if (now - t.t0 > 10 * 60000) tries.delete(k); }, 60000);
+
+
+// ---------- Web-Push (VAPID + aes128gcm), ohne Zusatzpakete ----------
+let VAPID = null;
+async function vapid() {
+  if (VAPID) return VAPID;
+  return docLock('push/vapid.json', async d => {
+    if (VAPID) return VAPID;
+    let o = await loadDoc(d);
+    if (!o || !o.pub || !o.d) {
+      const ec = crypto.createECDH('prime256v1'); ec.generateKeys();
+      o = { pub: ec.getPublicKey().toString('base64url'), d: ec.getPrivateKey().toString('base64url'), sub: 'mailto:schach@example.com' };
+      d.obj = o; d.dirty = true; await writeDoc(d, 'Push-Schlüssel');
+    }
+    const pub = Buffer.from(o.pub, 'base64url');
+    VAPID = { pub: o.pub, sub: o.sub || 'mailto:schach@example.com',
+      key: crypto.createPrivateKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', d: o.d, x: pub.subarray(1, 33).toString('base64url'), y: pub.subarray(33, 65).toString('base64url') } }) };
+    return VAPID;
+  });
+}
+function vapidJwt(v, aud) {
+  const h = b64u(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+  const p = b64u(JSON.stringify({ aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: v.sub }));
+  const sig = crypto.sign('sha256', Buffer.from(h + '.' + p), { key: v.key, dsaEncoding: 'ieee-p1363' });
+  return h + '.' + p + '.' + sig.toString('base64url');
+}
+// verschlüsselt eine Nachricht nach RFC 8291 (aes128gcm)
+function pushEncrypt(sub, payload) {
+  const uaPub = Buffer.from(sub.keys.p256dh, 'base64url'), auth = Buffer.from(sub.keys.auth, 'base64url');
+  const ec = crypto.createECDH('prime256v1'); ec.generateKeys();
+  const asPub = ec.getPublicKey(), shared = ec.computeSecret(uaPub), salt = crypto.randomBytes(16);
+  const ikm = Buffer.from(crypto.hkdfSync('sha256', shared, auth, Buffer.concat([Buffer.from('WebPush: info\0'), uaPub, asPub]), 32));
+  const cek = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16));
+  const nonce = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12));
+  const c = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const body = Buffer.concat([c.update(Buffer.concat([Buffer.from(payload), Buffer.from([2])])), c.final(), c.getAuthTag()]);
+  const head = Buffer.alloc(21); salt.copy(head, 0); head.writeUInt32BE(4096, 16); head[20] = 65;
+  return Buffer.concat([head, asPub, body]);
+}
+async function pushTo(fid, msg) {
+  try {
+    if (!STORE_OK || !ID_RE.test(fid || '')) return;
+    const ix = await idxGet(fid);
+    if (!ix || !ix.subs || !ix.subs.length) return;
+    const v = await vapid(), dead = [];
+    await Promise.all(ix.subs.map(async sub => {
+      try {
+        const u = new URL(sub.endpoint);
+        const r = await fetch(sub.endpoint, { method: 'POST', headers: {
+          TTL: '86400', Urgency: 'high', 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream',
+          Authorization: 'vapid t=' + vapidJwt(v, u.origin) + ', k=' + v.pub }, body: pushEncrypt(sub, JSON.stringify(msg)) });
+        if (r.status === 404 || r.status === 410) dead.push(sub.endpoint);
+        else if (!r.ok) console.log('Push', r.status, await r.text().catch(() => ''));
+      } catch (e) { console.log('Push-Fehler', e.message); }
+    }));
+    if (dead.length) await idxUpdate(fid, o => { o.subs = o.subs.filter(s => !dead.includes(s.endpoint)); });
+  } catch (e) { console.log('Push-Fehler', e.message); }
+}
+const pushLimit = new Map();   // nicht öfter als nötig nerven
+function pushOnce(fid, key, ms, msg) { const k = fid + '|' + key, t = pushLimit.get(k) || 0; if (Date.now() - t < ms) return; pushLimit.set(k, Date.now()); pushTo(fid, msg); }
+
+// ---------- Fernschach ----------
+const GID_RE = /^[a-z0-9]{10}$/;
+const newId = () => { let s = ''; const b = crypto.randomBytes(10); for (const x of b) s += 'abcdefghijkmnpqrstuvwxyz23456789'[x % 32]; return s; };
+function gameSummary(g, me) {
+  const my = g.w.fid === me ? 'w' : 'b', opp = my === 'w' ? g.b : g.w, n = g.moves.length;
+  return { id: g.id, my, opp: { fid: opp.fid, name: opp.name, av: opp.av || null }, n, turn: n % 2 ? 'b' : 'w', over: g.over || null, draw: g.draw || null,
+    upd: g.upd, created: g.created, days: g.days, trn: g.trn || null, last: g.moves[n - 1] || null, w: { fid: g.w.fid, name: g.w.name }, b: { fid: g.b.fid, name: g.b.name } };
+}
+async function createGame(white, black, days, trn, noIdx) {
+  const id = newId(), now = Date.now();
+  const g = { id, w: white, b: black, moves: [], created: now, upd: now, days, over: null, draw: null, trn: trn || null };
+  await docLock(gamePath(id), async d => { d.obj = g; d.loaded = true; d.dirty = true; await writeDoc(d, 'Fernpartie ' + id); });
+  if (!noIdx) for (const p of [white, black]) await idxUpdate(p.fid, o => { o.games = [id].concat(o.games.filter(x => x !== id)).slice(0, 300); });
+  return g;
+}
+function relayNote(fid, d) { sendAll(fid, { t: 'msg', from: 'SERVER00', d }); }
 
 // ---------- HTTP ----------
 function send(res, code, obj) {
@@ -173,16 +281,16 @@ async function api(req, res, url) {
     if (tooMany(ipOf(req)) || tooMany('u:' + n)) return send(res, 429, { err: 'slow', msg: 'Zu viele Versuche. Warte ein paar Minuten.' });
     if (p === '/api/register') {
       return lock(n, async u => {
-        if (await load(u, n)) return send(res, 409, { err: 'taken', msg: 'Diesen Benutzernamen gibt es schon. Nimm einen anderen oder melde dich an.' });
+        if (await load(u)) return send(res, 409, { err: 'taken', msg: 'Diesen Benutzernamen gibt es schon. Nimm einen anderen oder melde dich an.' });
         const salt = crypto.randomBytes(16).toString('hex');
-        u.rec = { v: 1, u: n, shown: String(b.u).trim().slice(0, 20), salt, hash: await hashPw(pw, salt), pv: 1, created: Date.now(), keys: {}, songs: {}, dels: [] };
+        u.obj = { v: 1, u: n, shown: String(b.u).trim().slice(0, 20), salt, hash: await hashPw(pw, salt), pv: 1, created: Date.now(), keys: {}, songs: {}, dels: [] };
         u.dirty = true;
-        try { await writeNow(u, n); } catch (e) { u.loaded = false; u.rec = null; throw e; }
+        try { await writeNow(u); } catch (e) { u.loaded = false; u.obj = null; throw e; }
         send(res, 200, { ok: true, u: n, tok: makeTok(n, 1) });
       });
     }
     return lock(n, async u => {
-      const rec = await load(u, n);
+      const rec = await load(u);
       const h = rec ? await hashPw(pw, rec.salt) : await hashPw(pw, 'x');
       if (!rec || !crypto.timingSafeEqual(Buffer.from(h), Buffer.from(rec.hash))) return send(res, 401, { err: 'wrong', msg: 'Benutzername oder Passwort stimmt nicht.' });
       send(res, 200, { ok: true, u: n, tok: makeTok(n, rec.pv) });
@@ -194,7 +302,7 @@ async function api(req, res, url) {
   if (!tok || !USER_RE.test(tok.u)) return send(res, 401, { err: 'auth', msg: 'Bitte melde dich neu an.' });
   const n = tok.u;
   const withUser = fn => lock(n, async u => {
-    const rec = await load(u, n);
+    const rec = await load(u);
     if (!rec || (rec.pv || 0) !== (tok.pv || 0)) return send(res, 401, { err: 'auth', msg: 'Bitte melde dich neu an.' });
     return fn(u, rec);
   });
@@ -215,8 +323,10 @@ async function api(req, res, url) {
         rec.keys[k] = { v: e.v, t: e.t }; changed = true;
       }
       if (Buffer.byteLength(JSON.stringify(rec.keys)) > MAX_DATA) return send(res, 413, { err: 'big', msg: 'Zu viele Daten.' });
-      if (changed) saveSoon(u, n);
+      if (changed) saveSoon(u);
       send(res, 200, { ok: true, keys: newer });
+      const fid = fidOfRec(rec);
+      if (fid && (b.keys || {})['schach-profile']) idxUpdate(fid, o => { if (o.u === n && o.name === nameOfRec(rec)) return false; if (o.u && o.u !== n) return false; o.u = n; o.name = nameOfRec(rec); o.av = avOfRec(rec); }).catch(e => console.log(e.message));
     });
   }
 
@@ -228,11 +338,130 @@ async function api(req, res, url) {
       const h = await hashPw(String(b.old || ''), rec.salt);
       if (!crypto.timingSafeEqual(Buffer.from(h), Buffer.from(rec.hash))) return send(res, 401, { err: 'wrong', msg: 'Das alte Passwort stimmt nicht.' });
       rec.salt = crypto.randomBytes(16).toString('hex'); rec.hash = await hashPw(np, rec.salt); rec.pv = (rec.pv || 0) + 1;
-      u.dirty = true; await writeNow(u, n);
+      u.dirty = true; await writeNow(u);
       send(res, 200, { ok: true, tok: makeTok(n, rec.pv) });
     });
   }
 
+
+  // ---------- Fernschach & Turniere ----------
+  if (p === '/api/fern' || p.startsWith('/api/fern/') || p.startsWith('/api/trn') || p.startsWith('/api/push/')) {
+    const me = await withUser((u, rec) => ({ fid: fidOfRec(rec), name: nameOfRec(rec), av: avOfRec(rec), rec }));
+    if (res.writableEnded) return;
+    if (p === '/api/push/key') return send(res, 200, { ok: true, key: (await vapid()).pub });
+    if (!me.fid) return send(res, 400, { err: 'noprof', msg: 'Lege zuerst dein Profil an (Einstellungen → Profil).' });
+    // Index sicherstellen (Konto <-> Freundes-Code)
+    const ix = await idxUpdate(me.fid, o => { if (o.u === n && o.name === me.name) return false; if (o.u && o.u !== n) return false; o.u = n; o.name = me.name; o.av = me.av; });
+    if (ix.u !== n) return send(res, 409, { err: 'fidtaken', msg: 'Dieser Freundes-Code gehört schon zu einem anderen Konto.' });
+    const meP = { fid: me.fid, u: n, name: me.name, av: me.av };
+
+    if (p === '/api/push/sub' && req.method === 'POST') {
+      const b = await readJSON(req, 8192), sub = b.sub;
+      if (!sub || typeof sub.endpoint !== 'string' || !/^https:\/\//.test(sub.endpoint) || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) return send(res, 400, { err: 'sub', msg: 'Ungültiges Abo.' });
+      await idxUpdate(me.fid, o => { o.subs = [{ endpoint: sub.endpoint, keys: { p256dh: String(sub.keys.p256dh), auth: String(sub.keys.auth) } }].concat(o.subs.filter(x => x.endpoint !== sub.endpoint)).slice(0, 6); });
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/push/unsub' && req.method === 'POST') {
+      const b = await readJSON(req, 8192);
+      await idxUpdate(me.fid, o => { const l = o.subs.length; o.subs = o.subs.filter(x => x.endpoint !== b.endpoint); return o.subs.length !== l; });
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/push/test' && req.method === 'POST') { await pushTo(me.fid, { title: 'Schach', body: 'Benachrichtigungen funktionieren ✓', tag: 'test', url: './#design' }); return send(res, 200, { ok: true }); }
+
+    if (p === '/api/fern' && req.method === 'GET') {
+      const list = [];
+      for (const id of ix.games.slice(0, 120)) { const g = await docLock(gamePath(id), d => loadDoc(d)); if (g) list.push(gameSummary(g, me.fid)); }
+      const trns = [];
+      for (const id of ix.trns.slice(0, 30)) { const t = await docLock(trnPath(id), d => loadDoc(d)); if (t) trns.push({ id: t.id, name: t.name, players: t.players, created: t.created, done: t.done || false }); }
+      return send(res, 200, { ok: true, me: me.fid, games: list, trns });
+    }
+    if (p === '/api/fern/new' && req.method === 'POST') {
+      const b = await readJSON(req, 4096), to = String(b.to || '').toUpperCase();
+      if (!ID_RE.test(to) || to === me.fid) return send(res, 400, { err: 'to', msg: 'Ungültiger Freundes-Code.' });
+      const ox = await idxGet(to);
+      if (!ox || !ox.u) return send(res, 404, { err: 'noacct', msg: 'Dein Freund braucht auch ein Konto (Einstellungen → Konto), damit ihr Fernschach spielen könnt.' });
+      const mine = ix.games.length;
+      if (mine >= 300) return send(res, 413, { err: 'full', msg: 'Du hast schon sehr viele Fernpartien.' });
+      const days = [1, 3, 7].includes(+b.days) ? +b.days : 3;
+      const col = b.col === 'w' || b.col === 'b' ? b.col : (Math.random() < .5 ? 'w' : 'b');
+      const opp = { fid: to, u: ox.u, name: ox.name || 'Freund', av: ox.av || null };
+      const g = await createGame(col === 'w' ? meP : opp, col === 'w' ? opp : meP, days);
+      relayNote(to, { k: 'fern', gid: g.id, why: 'new' });
+      pushOnce(to, 'new' + g.id, 0, { title: me.name + ' fordert dich zu einer Fernpartie heraus', body: 'Du spielst ' + (col === 'w' ? 'Schwarz' : 'Weiß') + '. Tippe, um die Partie zu öffnen.', tag: 'fern-' + g.id, url: './#fern/' + g.id });
+      return send(res, 200, { ok: true, game: gameSummary(g, me.fid) });
+    }
+    const gm = p.match(/^\/api\/fern\/([a-z0-9]{10})(\/(move|act))?$/);
+    if (gm) {
+      const id = gm[1];
+      return docLock(gamePath(id), async d => {
+        const g = await loadDoc(d);
+        if (!g || (g.w.fid !== me.fid && g.b.fid !== me.fid)) return send(res, 404, { err: 'none', msg: 'Partie nicht gefunden.' });
+        const my = g.w.fid === me.fid ? 'w' : 'b', opp = my === 'w' ? g.b : g.w;
+        if (req.method === 'GET') return send(res, 200, { ok: true, game: Object.assign(gameSummary(g, me.fid), { moves: g.moves }) });
+        if (g.over) return send(res, 409, { err: 'over', msg: 'Die Partie ist schon vorbei.', game: Object.assign(gameSummary(g, me.fid), { moves: g.moves }) });
+        const b = await readJSON(req, 8192);
+        const sq = x => Number.isInteger(x) && x >= 0 && x < 64;
+        let note = null;
+        if (gm[3] === 'move') {
+          const turn = g.moves.length % 2 ? 'b' : 'w';
+          if (turn !== my) return send(res, 409, { err: 'turn', msg: 'Du bist nicht am Zug.', game: Object.assign(gameSummary(g, me.fid), { moves: g.moves }) });
+          if (b.ply !== g.moves.length + 1 || !sq(b.f) || !sq(b.t)) return send(res, 409, { err: 'ply', msg: 'Die Partie hat sich geändert.', game: Object.assign(gameSummary(g, me.fid), { moves: g.moves }) });
+          g.moves.push({ f: b.f, t: b.t, p: /^[qrbn]$/.test(b.p || '') ? b.p : null, s: String(b.s || '').slice(0, 10), ts: Date.now() });
+          g.draw = null;
+          if (b.over && typeof b.over === 'object') {
+            const ov = { t: String(b.over.t || '').slice(0, 40), w: b.over.w === my ? my : null, why: String(b.over.why || '').slice(0, 60) };
+            if (ov.t === 'Schachmatt' && ov.w !== my) ov.w = my;
+            g.over = ov;
+          }
+          note = { title: me.name + ' hat gezogen' + (b.s ? ': ' + String(b.s).slice(0, 10) : ''), body: g.over ? (g.over.w ? 'Die Partie ist vorbei – ' + g.over.t + '.' : 'Die Partie endet remis.') : 'Du bist am Zug.' };
+        } else {
+          const a = b.a;
+          if (a === 'resign') { g.over = { t: me.name + ' hat aufgegeben', w: my === 'w' ? 'b' : 'w', why: '' }; note = { title: me.name + ' hat aufgegeben', body: 'Du gewinnst die Fernpartie! 🎉' }; }
+          else if (a === 'draw?') { g.draw = my; note = { title: me.name + ' bietet Remis an', body: 'Tippe, um die Partie zu öffnen.' }; }
+          else if (a === 'draw!' && g.draw && g.draw !== my) { g.over = { t: 'Remis', w: null, why: 'Remis vereinbart' }; g.draw = null; note = { title: me.name + ' nimmt das Remis an', body: 'Die Fernpartie endet remis.' }; }
+          else if (a === 'draw-' && g.draw && g.draw !== my) { g.draw = null; }
+          else return send(res, 400, { err: 'act', msg: 'Unbekannte Aktion.' });
+        }
+        g.upd = Date.now();
+        d.dirty = true; await writeDoc(d, 'Fernpartie ' + id);
+        if (g.trn && g.over) docLock(trnPath(g.trn), async td => { const t = await loadDoc(td); if (!t) return; const all = []; for (const x of t.games) { const gg = x === g.id ? g : await docLock(gamePath(x), dd => loadDoc(dd)); all.push(gg); } if (all.every(z => z && z.over) && !t.done) { t.done = Date.now(); td.dirty = true; await writeDoc(td, 'Turnier fertig'); } }).catch(() => {});
+        relayNote(opp.fid, { k: 'fern', gid: id, why: gm[3] || 'act' });
+        if (note) { note.tag = 'fern-' + id; note.url = './#fern/' + id; pushTo(opp.fid, note); }
+        send(res, 200, { ok: true, game: Object.assign(gameSummary(g, me.fid), { moves: g.moves }) });
+      });
+    }
+    if (p === '/api/trn/new' && req.method === 'POST') {
+      const b = await readJSON(req, 8192);
+      const fids = [...new Set((Array.isArray(b.fids) ? b.fids : []).map(x => String(x).toUpperCase()).filter(x => ID_RE.test(x) && x !== me.fid))].slice(0, 7);
+      if (fids.length < 2) return send(res, 400, { err: 'few', msg: 'Ein Turnier braucht mindestens 3 Spieler (du + 2 Freunde).' });
+      const players = [meP];
+      for (const f of fids) { const ox = await idxGet(f); if (!ox || !ox.u) return send(res, 404, { err: 'noacct', msg: (ox && ox.name || 'Ein Freund') + ' hat noch kein Konto. Alle Spieler brauchen ein Konto.' }); players.push({ fid: f, u: ox.u, name: ox.name || 'Freund', av: ox.av || null }); }
+      const days = [1, 3, 7].includes(+b.days) ? +b.days : 3;
+      const id = newId(), name = String(b.name || '').trim().slice(0, 40) || ('Turnier von ' + me.name);
+      const t = { id, name, by: me.fid, players: players.map(x => ({ fid: x.fid, name: x.name, av: x.av })), games: [], created: Date.now(), days, done: false };
+      // Jeder gegen jeden, Farben abwechselnd
+      for (let i = 0; i < players.length; i++) for (let j = i + 1; j < players.length; j++) {
+        const sw = (i + j) % 2 === 1;
+        const g = await createGame(sw ? players[j] : players[i], sw ? players[i] : players[j], days, id, true);
+        t.games.push(g.id); (players[i].g = players[i].g || []).push(g.id); (players[j].g = players[j].g || []).push(g.id);
+      }
+      await docLock(trnPath(id), async d => { d.obj = t; d.loaded = true; d.dirty = true; await writeDoc(d, 'Turnier ' + id); });
+      for (const pl of players) {
+        await idxUpdate(pl.fid, o => { o.trns = [id].concat(o.trns.filter(x => x !== id)).slice(0, 50); o.games = (pl.g || []).concat(o.games.filter(x => !(pl.g || []).includes(x))).slice(0, 300); });
+        if (pl.fid !== me.fid) { relayNote(pl.fid, { k: 'fern', trn: id, why: 'trn' }); pushTo(pl.fid, { title: 'Neues Turnier: ' + name, body: me.name + ' hat dich eingeladen. ' + (players.length - 1) + ' Partien warten auf dich.', tag: 'trn-' + id, url: './#trn/' + id }); }
+      }
+      return send(res, 200, { ok: true, trn: t });
+    }
+    const tm = p.match(/^\/api\/trn\/([a-z0-9]{10})$/);
+    if (tm && req.method === 'GET') {
+      const t = await docLock(trnPath(tm[1]), d => loadDoc(d));
+      if (!t || !t.players.some(x => x.fid === me.fid)) return send(res, 404, { err: 'none', msg: 'Turnier nicht gefunden.' });
+      const games = [];
+      for (const id of t.games) { const g = await docLock(gamePath(id), d => loadDoc(d)); if (g) games.push(gameSummary(g, g.w.fid === me.fid || g.b.fid === me.fid ? me.fid : g.w.fid)); }
+      return send(res, 200, { ok: true, trn: t, games });
+    }
+    return send(res, 404, { err: 'none', msg: 'Unbekannte Adresse.' });
+  }
   const sm = p.match(/^\/api\/song\/([a-z0-9]{4,24})$/);
   if (sm) {
     const id = sm[1];
@@ -263,7 +492,7 @@ async function api(req, res, url) {
         const sha = await ghPut(songPath(n, id), buf, null, 'Lied ' + n + '/' + id);
         rec.songs[id] = { n: nm, dur, ts, size: buf.length, type, sha };
         rec.dels = (rec.dels || []).filter(x => x !== id);
-        u.dirty = true; await writeNow(u, n);
+        u.dirty = true; await writeNow(u);
         send(res, 200, { ok: true });
       });
     }
@@ -272,7 +501,7 @@ async function api(req, res, url) {
       return withUser((u, rec) => {
         const s = rec.songs && rec.songs[id];
         if (!s) return send(res, 404, { err: 'none', msg: 'Lied nicht gefunden.' });
-        if (typeof b.n === 'string' && b.n.trim()) { s.n = b.n.trim().slice(0, 60); saveSoon(u, n); }
+        if (typeof b.n === 'string' && b.n.trim()) { s.n = b.n.trim().slice(0, 60); saveSoon(u); }
         send(res, 200, { ok: true });
       });
     }
@@ -281,7 +510,7 @@ async function api(req, res, url) {
         const s = rec.songs && rec.songs[id];
         if (s) { delete rec.songs[id]; try { await ghDel(songPath(n, id), s.sha, 'Lied gelöscht ' + n + '/' + id); } catch (e) { console.log(e.message); } }
         rec.dels = [id].concat((rec.dels || []).filter(x => x !== id)).slice(0, 500);
-        u.dirty = true; await writeNow(u, n);
+        u.dirty = true; await writeNow(u);
         send(res, 200, { ok: true });
       });
     }
@@ -419,7 +648,12 @@ function handle(c, m) {
     const to = String(m.to || '').toUpperCase();
     if (!ID_RE.test(to) || to === c.id) return;
     if (clients.has(to)) sendAll(to, { t: 'msg', from: c.id, d: m.d });
-    else sendJSON(c, { t: 'offline', to, k: m.d && m.d.k });
+    else {
+      sendJSON(c, { t: 'offline', to, k: m.d && m.d.k });
+      const k = m.d && m.d.k, nm = String(m.d && m.d.prof && m.d.prof.name || 'Ein Freund').slice(0, 18);
+      if (k === 'inv') pushOnce(to, 'inv' + c.id, 60000, { title: nm + ' will gegen dich spielen', body: 'Öffne die App und fordere ' + nm + ' zurück heraus!', tag: 'inv-' + c.id, url: './#local' });
+      else if (k === 'freq') pushOnce(to, 'freq' + c.id, 3600000, { title: nm + ' möchte dein Freund sein', body: 'Öffne die App, um die Anfrage anzunehmen.', tag: 'freq-' + c.id, url: './#local' });
+    }
   }
 }
 
