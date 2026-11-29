@@ -240,7 +240,7 @@ const newId = () => { let s = ''; const b = crypto.randomBytes(10); for (const x
 function gameSummary(g, me) {
   const my = g.w.fid === me ? 'w' : 'b', opp = my === 'w' ? g.b : g.w, n = g.moves.length;
   return { id: g.id, my, opp: { fid: opp.fid, name: opp.name, av: opp.av || null }, n, turn: n % 2 ? 'b' : 'w', over: g.over || null, draw: g.draw || null,
-    upd: g.upd, created: g.created, days: g.days, trn: g.trn || null, last: g.moves[n - 1] || null, w: { fid: g.w.fid, name: g.w.name }, b: { fid: g.b.fid, name: g.b.name } };
+    upd: g.upd, created: g.created, days: g.days, trn: g.trn || null, last: g.moves[n - 1] || null, lb: g.lb || null, w: { fid: g.w.fid, name: g.w.name }, b: { fid: g.b.fid, name: g.b.name } };
 }
 async function createGame(white, black, days, trn, noIdx) {
   const id = newId(), now = Date.now();
@@ -407,6 +407,7 @@ async function api(req, res, url) {
           if (turn !== my) return send(res, 409, { err: 'turn', msg: 'Du bist nicht am Zug.', game: Object.assign(gameSummary(g, me.fid), { moves: g.moves }) });
           if (b.ply !== g.moves.length + 1 || !sq(b.f) || !sq(b.t)) return send(res, 409, { err: 'ply', msg: 'Die Partie hat sich geändert.', game: Object.assign(gameSummary(g, me.fid), { moves: g.moves }) });
           g.moves.push({ f: b.f, t: b.t, p: /^[qrbn]$/.test(b.p || '') ? b.p : null, s: String(b.s || '').slice(0, 10), ts: Date.now() });
+          if (typeof b.b === 'string' && /^[.pnbrqkPNBRQK]{64}$/.test(b.b)) g.lb = b.b;
           g.draw = null;
           if (b.over && typeof b.over === 'object') {
             const ov = { t: String(b.over.t || '').slice(0, 40), w: b.over.w === my ? my : null, why: String(b.over.why || '').slice(0, 60) };
