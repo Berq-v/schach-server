@@ -55,6 +55,13 @@ async function ghGet(path) {
   }
   return { sha: j.sha, buf };
 }
+async function ghList(dir) {
+  const r = await ghFetch('GET', dir);
+  if (r.status === 404) return [];
+  if (!r.ok) throw ghErr(r, 'Auflisten');
+  const j = await r.json();
+  return Array.isArray(j) ? j.filter(x => x && x.type === 'file').map(x => x.name) : [];
+}
 async function ghRaw(path) {
   const r = await ghFetch('GET', path, null, 'application/vnd.github.raw+json');
   if (r.status === 404) return null;
@@ -187,6 +194,24 @@ function statsPublish(fid, n, rec) {
     o.games = o.games || []; o.trns = o.trns || []; o.subs = o.subs || [];
     d.obj = o; saveSoon(d, 15000);
   }).catch(e => console.log('Statistik:', e.message));
+}
+// einmalig: alle vorhandenen Konten in die Rangliste aufnehmen (auch wer die App lange nicht offen hatte)
+let lbFilling = false;
+async function lbBackfill() {
+  if (lbFilling) return; lbFilling = true;
+  try {
+    const lb = await docLock(LB_PATH, d => loadDoc(d));
+    if (lb && lb.bf >= 1) return;
+    const names = (await ghList('users')).filter(x => /\.json$/.test(x)).map(x => x.slice(0, -5)).filter(x => USER_RE.test(x));
+    for (const n of names) {
+      try { await lock(n, async u => { const rec = await load(u); const fid = rec && fidOfRec(rec); if (fid) statsPublish(fid, n, rec); }); } catch (e) { console.log('Rangliste füllen:', n, e.message); }
+      await wait(120);
+    }
+    await wait(1500);
+    await docLock(LB_PATH, async d => { const o = (await loadDoc(d)) || { list: [] }; o.bf = 1; d.obj = o; saveSoon(d, 3000); });
+    console.log('Rangliste gefüllt:', names.length, 'Konten');
+  } catch (e) { console.log('Rangliste füllen fehlgeschlagen:', e.message); }
+  finally { lbFilling = false; }
 }
 function lbPut(fid, e) {
   return docLock(LB_PATH, async d => {
@@ -364,9 +389,12 @@ async function api(req, res, url) {
   // weltweite Rangliste
   if (p === '/api/lb' && req.method === 'GET') {
     const lb = await docLock(LB_PATH, d => loadDoc(d));
+    if (!lb || !lb.bf) lbBackfill();
     const L = lb && Array.isArray(lb.list) ? lb.list : [];
+    const cnt = Math.max(1, Math.min(500, parseInt(url.searchParams.get('n'), 10) || 20));
     const me = String(url.searchParams.get('me') || ''), i = ID_RE.test(me) ? L.findIndex(x => x.f === me) : -1;
-    return send(res, 200, { ok: true, total: L.length, top: L.slice(0, 100), me: i >= 0 ? { rank: i + 1, e: L[i] } : null });
+    const withOn = x => Object.assign({}, x, { on: clients.has(x.f) });
+    return send(res, 200, { ok: true, total: L.length, top: L.slice(0, cnt).map(withOn), me: i >= 0 ? { rank: i + 1, e: withOn(L[i]) } : null, filling: !lb || !lb.bf });
   }
 
   // ab hier nur angemeldet
@@ -455,15 +483,37 @@ async function api(req, res, url) {
       out.sort((a, b) => b.upd - a.upd);
       return send(res, 200, { ok: true, chats: out });
     }
-    const cm = p.match(/^\/api\/chat\/([A-Z0-9]{8})(\/read)?$/);
+    const cm = p.match(/^\/api\/chat\/([A-Z0-9]{8})(\/read|\/edit|\/del)?$/);
     if (cm) {
       const to = cm[1];
       if (to === me.fid) return send(res, 400, { err: 'self', msg: 'Mit dir selbst chatten geht nicht 😄' });
       if (req.method === 'GET') {
         const c = await docLock(chatPath(me.fid, to), d => loadDoc(d));
         const since = +url.searchParams.get('since') || 0;
-        const msgs = c ? c.msgs.filter(m => m.ts > since).slice(-150) : [];
+        const msgs = c ? c.msgs.filter(m => (m.u || m.ts) > since).slice(-150) : [];
         return send(res, 200, { ok: true, msgs, read: c && c.read || {} });
+      }
+      // Nachricht bearbeiten oder löschen (nur eigene)
+      if (req.method === 'POST' && (cm[2] === '/edit' || cm[2] === '/del')) {
+        const b = await readJSON(req, 4096), del = cm[2] === '/del', id = String(b.id || '');
+        const tx = String(b.tx || '').replace(/[\u0000-\u0008\u000b-\u001f]/g, '').trim().slice(0, 1000);
+        if (!del && !tx) return send(res, 400, { err: 'empty', msg: 'Leere Nachricht.' });
+        let out = null, err = null;
+        await docLock(chatPath(me.fid, to), async d => {
+          const c = await loadDoc(d); const m = c && c.msgs.find(x => x.id === id);
+          if (!m) { err = [404, 'gone', 'Die Nachricht gibt es nicht mehr.']; return; }
+          if (m.f !== me.fid) { err = [403, 'notmine', 'Du kannst nur deine eigenen Nachrichten ändern.']; return; }
+          if (m.del) { err = [400, 'del', 'Die Nachricht wurde schon gelöscht.']; return; }
+          const now = Date.now();
+          if (del) { m.del = 1; delete m.tx; delete m.g; delete m.re; delete m.ed; }
+          else { if (m.k !== 't') { err = [400, 'kind', 'Nur Textnachrichten kann man bearbeiten.']; return; } m.tx = tx; m.ed = now; }
+          m.u = now;
+          for (const x of c.msgs) if (x.re && x.re.id === id) { if (del) { x.re.del = 1; delete x.re.tx; } else x.re.tx = tx.slice(0, 90); x.u = now; }
+          out = m; d.obj = c; saveSoon(d, 1500);
+        });
+        if (err) return send(res, err[0], { err: err[1], msg: err[2] });
+        relayNote(to, { k: 'chatupd', from: me.fid });
+        return send(res, 200, { ok: true, msg: out });
       }
       if (req.method === 'POST' && cm[2]) {
         const b = await readJSON(req, 1024);
@@ -489,6 +539,7 @@ async function api(req, res, url) {
         await docLock(chatPath(me.fid, to), async d => {
           const c = (await loadDoc(d)) || { a: [me.fid, to].sort()[0], b: [me.fid, to].sort()[1], msgs: [], read: {} };
           if (!c.msgs.length) first = true;
+          if (b.re) { const r = c.msgs.find(x => x.id === String(b.re)); if (r) msg.re = r.del ? { id: r.id, f: r.f, del: 1 } : { id: r.id, f: r.f, k: r.k, tx: r.k === 't' ? String(r.tx || '').slice(0, 90) : null }; }
           c.msgs.push(msg); if (c.msgs.length > 400) c.msgs = c.msgs.slice(-400);
           c.read = c.read || {}; c.read[me.fid] = msg.ts;
           d.obj = c; saveSoon(d, first ? 300 : 2500);
