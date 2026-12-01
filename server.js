@@ -158,6 +158,8 @@ const idxGet = fid => docLock(idxPath(fid), d => loadDoc(d));
 
 // ---------- Öffentliche Profile & weltweite Rangliste ----------
 const LB_PATH = 'lb.json';
+// In den Ranglisten ausgeblendete Spieler: sie tauchen bei anderen nicht auf und sehen selbst nur sich
+const LB_HIDDEN = new Set(['FSFM3JAY']);
 const num = x => (Number.isFinite(+x) ? +x : 0);
 function pubStats(rec) {
   const K = rec.keys || {}, pr = (K['schach-prog'] || {}).v || {}, hi = (K['schach-history'] || {}).v;
@@ -383,16 +385,18 @@ async function api(req, res, url) {
     const o = await idxGet(pm[1]);
     if (!o || !o.u) return send(res, 404, { err: 'noprof', msg: 'Dieser Spieler hat noch kein Konto.' });
     let rank = null;
-    try { const lb = await docLock(LB_PATH, d => loadDoc(d)); const i = (lb && lb.list || []).findIndex(x => x.f === pm[1]); if (i >= 0) rank = i + 1; } catch (e) {}
+    try { if (!LB_HIDDEN.has(pm[1])) { const lb = await docLock(LB_PATH, d => loadDoc(d)); const i = (lb && lb.list || []).filter(x => !LB_HIDDEN.has(x.f)).findIndex(x => x.f === pm[1]); if (i >= 0) rank = i + 1; } } catch (e) {}
     return send(res, 200, { ok: true, p: { fid: pm[1], name: o.name || 'Spieler', av: o.av || null, st: o.st || null, eh: o.eh || [], rank, since: o.stT || null } });
   }
   // weltweite Rangliste
   if (p === '/api/lb' && req.method === 'GET') {
     const lb = await docLock(LB_PATH, d => loadDoc(d));
     if (!lb || !lb.bf) lbBackfill();
-    const L = lb && Array.isArray(lb.list) ? lb.list : [];
+    const ALL = lb && Array.isArray(lb.list) ? lb.list : [];
     const cnt = Math.max(1, Math.min(500, parseInt(url.searchParams.get('n'), 10) || 20));
-    const me = String(url.searchParams.get('me') || ''), i = ID_RE.test(me) ? L.findIndex(x => x.f === me) : -1;
+    const me = String(url.searchParams.get('me') || '');
+    const L = LB_HIDDEN.has(me) ? ALL.filter(x => x.f === me) : ALL.filter(x => !LB_HIDDEN.has(x.f));
+    const i = ID_RE.test(me) ? L.findIndex(x => x.f === me) : -1;
     const withOn = x => Object.assign({}, x, { on: clients.has(x.f) });
     return send(res, 200, { ok: true, total: L.length, top: L.slice(0, cnt).map(withOn), me: i >= 0 ? { rank: i + 1, e: withOn(L[i]) } : null, filling: !lb || !lb.bf });
   }
