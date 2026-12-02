@@ -142,6 +142,9 @@ const writeNow = d => writeDoc(d, 'Konto');
 const fidOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; return p && typeof p.fid === 'string' && ID_RE.test(p.fid) ? p.fid : null; };
 const nameOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; return String(p && p.name || rec.shown || rec.u || 'Spieler').slice(0, 18); };
 const avOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; const a = p && p.av; if (!a) return null; if (a.t === 'em') return { t: 'em', e: String(a.e || '').slice(0, 8), c: String(a.c || '').slice(0, 7) }; if (a.t === 'p' && Number.isInteger(a.i) && a.i >= 0 && a.i < 64) return { t: 'p', i: a.i, c: /^#[0-9a-fA-F]{6}$/.test(a.c || '') ? a.c : '#5b6b8a' }; return null; };
+const TITLE_KEYS = new Set(['freund', 'raetsel', 'jaeger', 'meister', 'elf', 'owner', 'brilliant']);
+const TITLE_ONLY = { owner: 'A5BY8RCZ', brilliant: 'WFNSG6PM' };
+const titleOfRec = (rec, fid) => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; if (!p || typeof p.title !== 'string') return null; const t = p.title; if (t === '') return ''; if (!TITLE_KEYS.has(t)) return null; if (TITLE_ONLY[t] && TITLE_ONLY[t] !== fid) return null; return t; };
 
 // Index pro Freundes-Code: welches Konto, welche Fernpartien/Turniere, Push-Abos
 async function idxUpdate(fid, fn) {
@@ -183,16 +186,16 @@ function pubStats(rec) {
 }
 // Statistik im Index ablegen (nur wenn sich etwas geändert hat) + Rangliste pflegen
 function statsPublish(fid, n, rec) {
-  const st = pubStats(rec), name = nameOfRec(rec), av = avOfRec(rec);
+  const st = pubStats(rec), name = nameOfRec(rec), av = avOfRec(rec), ti = titleOfRec(rec, fid);
   docLock(idxPath(fid), async d => {
     const o = (await loadDoc(d)) || { fid, u: null, games: [], trns: [], subs: [] };
     if (o.u && o.u !== n) return;
-    lbPut(fid, { n: name, av, e: st.elo, g: st.fw + st.fd + st.fl, p: st.pz });
+    lbPut(fid, { n: name, av, ti, e: st.elo, g: st.fw + st.fd + st.fl, p: st.pz });
     const old = o.st || {}, eh = Array.isArray(o.eh) ? o.eh : [];
     if (!eh.length || eh[eh.length - 1][1] !== st.elo) { eh.push([Date.now(), st.elo]); while (eh.length > 40) eh.shift(); }
-    const same = JSON.stringify(old) === JSON.stringify(st) && o.name === name && JSON.stringify(o.av) === JSON.stringify(av) && o.eh && o.eh.length === eh.length;
+    const same = JSON.stringify(old) === JSON.stringify(st) && o.name === name && JSON.stringify(o.av) === JSON.stringify(av) && o.ti === ti && o.eh && o.eh.length === eh.length;
     if (same) return;
-    o.u = n; o.name = name; o.av = av; o.st = st; o.eh = eh; o.stT = Date.now();
+    o.u = n; o.name = name; o.av = av; o.ti = ti; o.st = st; o.eh = eh; o.stT = Date.now();
     o.games = o.games || []; o.trns = o.trns || []; o.subs = o.subs || [];
     d.obj = o; saveSoon(d, 15000);
   }).catch(e => console.log('Statistik:', e.message));
@@ -221,7 +224,7 @@ function lbPut(fid, e) {
     const L = Array.isArray(o.list) ? o.list : [];
     const i = L.findIndex(x => x.f === fid), cur = i >= 0 ? L[i] : null;
     const ne = Object.assign({ f: fid }, e, { t: cur && cur.e === e.e && cur.g === e.g ? cur.t : Date.now() });
-    if (cur && cur.n === ne.n && cur.e === ne.e && cur.g === ne.g && cur.p === ne.p && JSON.stringify(cur.av) === JSON.stringify(ne.av)) return;
+    if (cur && cur.n === ne.n && cur.e === ne.e && cur.g === ne.g && cur.p === ne.p && cur.ti === ne.ti && JSON.stringify(cur.av) === JSON.stringify(ne.av)) return;
     if (i >= 0) L[i] = ne; else L.push(ne);
     L.sort((a, b) => b.e - a.e || b.g - a.g || a.t - b.t);
     o.list = L.slice(0, 2000); d.obj = o; saveSoon(d, 20000);
@@ -386,7 +389,7 @@ async function api(req, res, url) {
     if (!o || !o.u) return send(res, 404, { err: 'noprof', msg: 'Dieser Spieler hat noch kein Konto.' });
     let rank = null;
     try { if (!LB_HIDDEN.has(pm[1])) { const lb = await docLock(LB_PATH, d => loadDoc(d)); const i = (lb && lb.list || []).filter(x => !LB_HIDDEN.has(x.f)).findIndex(x => x.f === pm[1]); if (i >= 0) rank = i + 1; } } catch (e) {}
-    return send(res, 200, { ok: true, p: { fid: pm[1], name: o.name || 'Spieler', av: o.av || null, st: o.st || null, eh: o.eh || [], rank, since: o.stT || null } });
+    return send(res, 200, { ok: true, p: { fid: pm[1], name: o.name || 'Spieler', av: o.av || null, ti: o.ti == null ? null : o.ti, st: o.st || null, eh: o.eh || [], rank, since: o.stT || null } });
   }
   // weltweite Rangliste
   if (p === '/api/lb' && req.method === 'GET') {
@@ -482,7 +485,7 @@ async function api(req, res, url) {
         if (!c || !c.msgs.length) continue;
         const ox = await idxGet(fid);
         const rd = (c.read && c.read[me.fid]) || 0;
-        out.push({ fid, name: (ox && ox.name) || 'Freund', av: (ox && ox.av) || null, last: c.msgs[c.msgs.length - 1], unread: c.msgs.filter(m => m.f !== me.fid && m.ts > rd).length, upd: c.msgs[c.msgs.length - 1].ts });
+        out.push({ fid, name: (ox && ox.name) || 'Freund', av: (ox && ox.av) || null, ti: ox && ox.ti != null ? ox.ti : null, last: c.msgs[c.msgs.length - 1], unread: c.msgs.filter(m => m.f !== me.fid && m.ts > rd).length, upd: c.msgs[c.msgs.length - 1].ts });
       }
       out.sort((a, b) => b.upd - a.upd);
       return send(res, 200, { ok: true, chats: out });
