@@ -141,7 +141,7 @@ const load = d => loadDoc(d);
 const writeNow = d => writeDoc(d, 'Konto');
 const fidOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; return p && typeof p.fid === 'string' && ID_RE.test(p.fid) ? p.fid : null; };
 const nameOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; return String(p && p.name || rec.shown || rec.u || 'Spieler').slice(0, 18); };
-const avOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; const a = p && p.av; if (!a) return null; if (a.t === 'em') return { t: 'em', e: String(a.e || '').slice(0, 8), c: String(a.c || '').slice(0, 7) }; return null; };
+const avOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; const a = p && p.av; if (!a) return null; if (a.t === 'em') return { t: 'em', e: String(a.e || '').slice(0, 8), c: String(a.c || '').slice(0, 7) }; if (a.t === 'p' && Number.isInteger(a.i) && a.i >= 0 && a.i < 64) return { t: 'p', i: a.i, c: /^#[0-9a-fA-F]{6}$/.test(a.c || '') ? a.c : '#5b6b8a' }; return null; };
 
 // Index pro Freundes-Code: welches Konto, welche Fernpartien/Turniere, Push-Abos
 async function idxUpdate(fid, fn) {
