@@ -158,6 +158,18 @@ async function idxUpdate(fid, fn) {
 }
 const idxGet = fid => docLock(idxPath(fid), d => loadDoc(d));
 
+// ---------- Sperren (nur der Owner kann bannen) ----------
+const BANS_PATH = 'bans.json';
+let BANS = null;
+async function bansLoad() { if (BANS) return BANS; BANS = (await docLock(BANS_PATH, d => loadDoc(d))) || {}; return BANS; }
+const banActive = b => (b && (!b.until || b.until > Date.now()) ? b : null);
+async function banOf(fid) { if (!fid) return null; try { return banActive((await bansLoad())[fid]); } catch (e) { return null; } }
+const banMsg = b => 'Du bist ' + (b.until ? 'bis ' + new Date(b.until).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' Uhr' : 'dauerhaft') + (b.scope === 'online' ? ' von Online-Partien' : '') + ' gesperrt.' + (b.reason ? ' Grund: ' + b.reason : '');
+const banPub = b => ({ until: b.until || 0, reason: b.reason || '', scope: b.scope, msg: banMsg(b) });
+async function bansSave(fn) {
+  return docLock(BANS_PATH, async d => { await loadDoc(d); d.obj = d.obj || {}; fn(d.obj); for (const [k, v] of Object.entries(d.obj)) if (!banActive(v)) delete d.obj[k]; BANS = d.obj; d.dirty = true; await writeDoc(d, 'Sperren'); });
+}
+
 
 // ---------- Öffentliche Profile & weltweite Rangliste ----------
 const LB_PATH = 'lb.json';
@@ -374,10 +386,15 @@ async function api(req, res, url) {
       });
     }
     return lock(n, async u => {
-      const rec = await load(u);
-      const h = rec ? await hashPw(pw, rec.salt) : await hashPw(pw, 'x');
+      // Nach einer Umbenennung durch den Owner zeigt users/<neuer Name>.json nur auf das eigentliche Konto (alias)
+      let rec = await load(u), key = n;
+      if (rec && rec.alias) { key = rec.alias; rec = USER_RE.test(key) ? await lock(key, uu => load(uu)) : null; if (rec && rec.loginName !== n) rec = null; }
+      else if (rec && rec.loginName && rec.loginName !== n) rec = null;
+      const h = rec && rec.hash ? await hashPw(pw, rec.salt) : await hashPw(pw, 'x');
       if (!rec || !crypto.timingSafeEqual(Buffer.from(h), Buffer.from(rec.hash))) return send(res, 401, { err: 'wrong', msg: 'Benutzername oder Passwort stimmt nicht.' });
-      send(res, 200, { ok: true, u: n, tok: makeTok(n, rec.pv) });
+      const bb = await banOf(fidOfRec(rec));
+      if (bb && bb.scope === 'all') return send(res, 403, { err: 'banned', msg: banMsg(bb), ban: banPub(bb) });
+      send(res, 200, { ok: true, u: n, tok: makeTok(key, rec.pv) });
     });
   }
 
@@ -411,6 +428,8 @@ async function api(req, res, url) {
   const withUser = fn => lock(n, async u => {
     const rec = await load(u);
     if (!rec || (rec.pv || 0) !== (tok.pv || 0)) return send(res, 401, { err: 'auth', msg: 'Bitte melde dich neu an.' });
+    const bb = await banOf(fidOfRec(rec));
+    if (bb && bb.scope === 'all') return send(res, 403, { err: 'banned', msg: banMsg(bb), ban: banPub(bb) });
     return fn(u, rec);
   });
 
@@ -459,6 +478,57 @@ async function api(req, res, url) {
     });
   }
 
+  // Owner kann den Benutzernamen (Anmeldename) eines Kontos ändern; die Daten bleiben, wo sie sind
+  if (p === '/api/admin/rename' && req.method === 'POST') {
+    const b = await readJSON(req, 4096);
+    const fid = String(b.fid || '').toUpperCase().replace(/[^A-Z0-9]/g, ''), shown = String(b.u || '').trim(), nn = shown.toLowerCase();
+    if (!ID_RE.test(fid)) return send(res, 400, { err: 'fid', msg: 'Ungültiger Freundes-Code.' });
+    if (!USER_RE.test(nn)) return send(res, 400, { err: 'user', msg: 'Der Benutzername braucht 3–20 Zeichen: Buchstaben, Zahlen, Punkt, Strich oder Unterstrich.' });
+    let ok = false;
+    await withUser((u, rec) => { ok = fidOfRec(rec) === TITLE_ONLY.owner; if (!ok) send(res, 403, { err: 'forbidden', msg: 'Nur der Owner darf Benutzernamen ändern.' }); });
+    if (!ok) return;
+    const ix = await idxGet(fid), tn = ix && ix.u;
+    if (!tn) return send(res, 404, { err: 'none', msg: 'Zu diesem Code gibt es kein Konto.' });
+    return lock(tn, async u => {
+      const rec = await load(u);
+      if (!rec || !rec.hash) return send(res, 404, { err: 'none', msg: 'Zu diesem Code gibt es kein Konto.' });
+      const cur = rec.loginName || tn;
+      if (nn === cur) return send(res, 400, { err: 'same', msg: 'Das ist schon der Benutzername.' });
+      // neuen Namen reservieren (außer es ist der ursprüngliche Speichername)
+      if (nn !== tn) {
+        const taken = await lock(nn, async a => { if (await load(a)) return true; a.obj = { v: 1, alias: tn, at: Date.now() }; a.dirty = true; await writeNow(a); return false; });
+        if (taken) return send(res, 409, { err: 'taken', msg: 'Diesen Benutzernamen gibt es schon.' });
+      }
+      // alten Zusatz-Namen freigeben
+      if (cur !== tn) await lock(cur, async a => { const o = await load(a); if (o && o.alias === tn && a.sha) { await ghSerial(() => ghDel(a.path, a.sha, 'Name frei')); a.obj = null; a.sha = null; } });
+      if (nn === tn) delete rec.loginName; else rec.loginName = nn;
+      rec.shown = shown.slice(0, 20); rec.pv = (rec.pv || 0) + 1;
+      u.dirty = true; await writeNow(u);
+      console.log('Benutzername geändert:', cur, '->', nn);
+      send(res, 200, { ok: true, u: nn });
+    });
+  }
+
+  if (p === '/api/admin/ban' || p === '/api/admin/unban') {
+    const isGet = req.method === 'GET', b = isGet ? {} : await readJSON(req, 4096);
+    const fid = String((isGet ? url.searchParams.get('fid') : b.fid) || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!ID_RE.test(fid)) return send(res, 400, { err: 'fid', msg: 'Ungültiger Freundes-Code.' });
+    let ok = false;
+    await withUser((u, rec) => { ok = fidOfRec(rec) === TITLE_ONLY.owner; if (!ok) send(res, 403, { err: 'forbidden', msg: 'Nur der Owner darf bannen.' }); });
+    if (!ok) return;
+    if (isGet) { const bb = await banOf(fid); return send(res, 200, { ok: true, ban: bb ? banPub(bb) : null }); }
+    if (fid === TITLE_ONLY.owner) return send(res, 400, { err: 'self', msg: 'Den Owner kann man nicht bannen.' });
+    if (p === '/api/admin/unban') { await bansSave(B => { delete B[fid]; }); console.log('Bann aufgehoben:', fid); return send(res, 200, { ok: true }); }
+    const days = Number(b.days), reason = String(b.reason || '').replace(/\s+/g, ' ').trim().slice(0, 200), scope = b.scope === 'all' ? 'all' : 'online';
+    if (!(days === 0 || (days >= 1 && days <= 3650))) return send(res, 400, { err: 'days', msg: 'Ungültige Dauer.' });
+    if (reason.length < 2) return send(res, 400, { err: 'reason', msg: 'Bitte gib einen Grund an.' });
+    const ban = { until: days ? Date.now() + days * 86400000 : 0, reason, scope, at: Date.now() };
+    await bansSave(B => { B[fid] = ban; });
+    console.log('Gebannt:', fid, scope, days || 'dauerhaft');
+    for (const c of [...(clients.get(fid) || [])]) { c.banned = true; sendJSON(c, Object.assign({ t: 'banned' }, banPub(ban))); setTimeout(() => closeConn(c), 400); }
+    return send(res, 200, { ok: true, ban: banPub(ban) });
+  }
+
   if (p === '/api/pass' && req.method === 'POST') {
     const b = await readJSON(req, 4096);
     const np = String(b.p || '');
@@ -479,6 +549,7 @@ async function api(req, res, url) {
     if (res.writableEnded) return;
     if (p === '/api/push/key') return send(res, 200, { ok: true, key: (await vapid()).pub });
     if (!me.fid) return send(res, 400, { err: 'noprof', msg: 'Lege zuerst dein Profil an (Einstellungen → Profil).' });
+    if (p.startsWith('/api/fern') || p.startsWith('/api/trn')) { const bo = await banOf(me.fid); if (bo) return send(res, 403, { err: 'banned', msg: banMsg(bo), ban: banPub(bo) }); }
     // Index sicherstellen (Konto <-> Freundes-Code)
     const ix = await idxUpdate(me.fid, o => { if (o.u === n && o.name === me.name) return false; if (o.u && o.u !== n) return false; o.u = n; o.name = me.name; o.av = me.av; });
     if (ix.u !== n) return send(res, 409, { err: 'fidtaken', msg: 'Dieser Freundes-Code gehört schon zu einem anderen Konto.' });
@@ -798,6 +869,7 @@ server.on('upgrade', (req, sock) => {
   set.add(c);
   if (first) notify(id, true);
 
+  banOf(id).then(b => { if (b && !c.closed) { c.banned = true; sendJSON(c, Object.assign({ t: 'banned' }, banPub(b))); setTimeout(() => closeConn(c), 400); } });
   sock.on('data', d => {
     c.buf = Buffer.concat([c.buf, d]);
     if (c.buf.length > MAX_MSG + 16) { closeConn(c); return; }
@@ -837,7 +909,7 @@ function parse(c) {
 // ---------- Nachrichten ----------
 function unwatch(c) { for (const w of c.watch) { const s = watchers.get(w); if (s) { s.delete(c); if (!s.size) watchers.delete(w); } } }
 function handle(c, m) {
-  if (!m || typeof m.t !== 'string') return;
+  if (!m || typeof m.t !== 'string' || c.banned) return;
   // einfacher Schutz gegen Überflutung: höchstens 60 Nachrichten pro 10 Sekunden
   const now = Date.now();
   if (now - c.t0 > 10000) { c.t0 = now; c.n = 0; }
