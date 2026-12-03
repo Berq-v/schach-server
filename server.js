@@ -438,6 +438,27 @@ async function api(req, res, url) {
     });
   }
 
+  // Owner kann das Passwort eines Kontos (per Freundes-Code) neu setzen, z. B. wenn jemand es vergessen hat
+  if (p === '/api/admin/resetpw' && req.method === 'POST') {
+    const b = await readJSON(req, 4096);
+    const np = String(b.p || ''), fid = String(b.fid || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (np.length < 6 || np.length > 200) return send(res, 400, { err: 'pass', msg: 'Das neue Passwort braucht mindestens 6 Zeichen.' });
+    if (!ID_RE.test(fid)) return send(res, 400, { err: 'fid', msg: 'Ungültiger Freundes-Code.' });
+    let ok = false;
+    await withUser((u, rec) => { ok = fidOfRec(rec) === TITLE_ONLY.owner; if (!ok) send(res, 403, { err: 'forbidden', msg: 'Nur der Owner darf Passwörter zurücksetzen.' }); });
+    if (!ok) return;
+    const ix = await idxGet(fid), tn = ix && ix.u;
+    if (!tn) return send(res, 404, { err: 'none', msg: 'Zu diesem Code gibt es kein Konto.' });
+    return lock(tn, async u => {
+      const rec = await load(u);
+      if (!rec) return send(res, 404, { err: 'none', msg: 'Zu diesem Code gibt es kein Konto.' });
+      rec.salt = crypto.randomBytes(16).toString('hex'); rec.hash = await hashPw(np, rec.salt); rec.pv = (rec.pv || 0) + 1;
+      u.dirty = true; await writeNow(u);
+      console.log('Passwort zurückgesetzt für', tn);
+      send(res, 200, { ok: true, u: rec.shown || tn });
+    });
+  }
+
   if (p === '/api/pass' && req.method === 'POST') {
     const b = await readJSON(req, 4096);
     const np = String(b.p || '');
