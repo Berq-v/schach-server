@@ -84,6 +84,61 @@ async function ghDel(path, sha, msg) {
   if (!r.ok && r.status !== 404) throw ghErr(r, 'Löschen');
 }
 
+// ---------- Rätsel-Fortschritt (schach-prog) schützen ----------
+// Kategorien sehen so aus: { n: Anzahl gelöst, r: 'ssese…' (s = ohne Hilfe, e = mit Hilfe) }
+const isPz = c => !!c && typeof c === 'object' && typeof c.n === 'number' && typeof c.r === 'string';
+const PROG_NUM = ['total', 'streakBest', 'games', 'online', 'onlineWins', 'fern', 'fernWins', 'trnPlayed', 'trnWon'];
+// nimmt "hi" als Grundlage und holt aus "lo" alles, was dort weiter ist (gibt hi selbst zurück, wenn nichts fehlt)
+function progMerge(lo, hi) {
+  const obj = x => !!x && typeof x === 'object' && !Array.isArray(x);
+  if (!obj(lo) || !obj(hi)) return hi;
+  let out = null; const W = () => out || (out = Object.assign({}, hi));
+  for (const [k, c] of Object.entries(lo)) if (isPz(c) && !(isPz(hi[k]) && hi[k].n >= c.n)) W()[k] = c;
+  for (const k of PROG_NUM) if (typeof lo[k] === 'number' && !(typeof hi[k] === 'number' && hi[k] >= lo[k])) W()[k] = lo[k];
+  if (obj(lo.ach)) for (const [id, t] of Object.entries(lo.ach)) if (!(obj(hi.ach) && hi.ach[id])) { const o = W(); if (o.ach === hi.ach) o.ach = Object.assign({}, hi.ach); o.ach[id] = t; }
+  return out || hi;
+}
+const pzSum = p => { let s = 0; if (p && typeof p === 'object') for (const c of Object.values(p)) if (isPz(c)) s += c.n; return s; };
+const pzPath = p => { const c = p && p.path; return isPz(c) ? { n: c.n, acc: c.n ? Math.round((c.r.match(/s/g) || []).length / c.n * 100) : 0 } : { n: 0, acc: 0 }; };
+const pzScore = pzSum;
+function ghHdr(accept) { return { Authorization: 'Bearer ' + GH_TOKEN, Accept: accept || 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'schach-server' }; }
+async function ghCommits(path, page) {
+  const r = await fetch(GH_API + '/repos/' + GH_REPO + '/commits?path=' + encodeURIComponent(path) + '&per_page=100&page=' + page + (GH_BRANCH ? '&sha=' + encodeURIComponent(GH_BRANCH) : ''), { headers: ghHdr() });
+  if (!r.ok) throw ghErr(r, 'Verlauf');
+  const j = await r.json();
+  return Array.isArray(j) ? j.map(c => c && c.sha).filter(Boolean) : [];
+}
+async function ghProgAt(path, sha) {
+  const r = await fetch(GH_API + '/repos/' + GH_REPO + '/contents/' + path + '?ref=' + sha, { headers: ghHdr('application/vnd.github.raw+json') });
+  if (r.status === 404) return null;
+  if (!r.ok) throw ghErr(r, 'Verlauf lesen');
+  try { const o = JSON.parse(Buffer.from(await r.arrayBuffer()).toString('utf8')); return o && o.keys && o.keys['schach-prog'] ? o.keys['schach-prog'].v : null; } catch (e) { return null; }
+}
+// Sucht im Verlauf (neueste zuerst) die letzte Version VOR dem Rückfall, also mit mehr Rätseln als jetzt.
+// Grob in Schritten suchen, dann genau eingrenzen. Danach noch ein Stück weiter zurück schauen, ob es noch mehr gab.
+async function progFromHistory(path, curScore) {
+  const shas = []; let page = 1, end = false;
+  const shaAt = async i => { while (!end && shas.length <= i && page <= 60) { const s = await ghCommits(path, page++); if (s.length < 100) end = true; shas.push(...s); } return shas[i]; };
+  const cache = new Map();
+  const at = async i => { if (cache.has(i)) return cache.get(i); const sha = await shaAt(i); const v = sha ? await ghProgAt(path, sha) : undefined; const o = sha ? { v, s: pzScore(v) } : null; cache.set(i, o); return o; };
+  const STEP = 20, t0 = Date.now();
+  let lo = 0, hit = -1;
+  for (let i = STEP; Date.now() - t0 < 60000; i += STEP) {
+    const o = await at(i);
+    if (!o) { const last = shas.length - 1; if (last > lo) { const z = await at(last); if (z && z.s > curScore) hit = last; } break; }
+    if (o.s > curScore) { hit = i; break; }
+    lo = i;
+  }
+  if (hit < 0) return null;
+  // genau eingrenzen: neueste Version mit mehr als jetzt
+  let a = lo, bIdx = hit;
+  while (bIdx - a > 1) { const mid = (a + bIdx) >> 1, o = await at(mid); if (o && o.s > curScore) bIdx = mid; else a = mid; }
+  let best = (await at(bIdx)).v, bs = pzScore(best);
+  // ein paar ältere Stände prüfen (falls es zwei Rückfälle gab)
+  for (let i = bIdx + STEP; i <= bIdx + STEP * 6 && Date.now() - t0 < 75000; i += STEP) { const o = await at(i); if (!o) break; if (o.s > bs) { best = progMerge(o.v, best); bs = pzScore(best); } }
+  return best;
+}
+
 // Dateien (Konten, Partien, Turniere, Indizes) im Speicher zwischenspeichern.
 // Pro Datei wird nacheinander gearbeitet, und alle Schreibzugriffe auf GitHub laufen über EINE Warteschlange
 // (sonst meldet GitHub bei gleichzeitigen Commits Konflikte).
@@ -445,6 +500,11 @@ async function api(req, res, url) {
       for (const [k, e] of Object.entries(b.keys || {})) {
         if (!/^schach-[a-z0-9-]{1,30}$/.test(k) || !e || typeof e.t !== 'number') continue;
         const cur = rec.keys[k];
+        // Rätsel-Fortschritt darf nie kleiner werden (ein Gerät mit altem Stand hat sonst alles überschrieben)
+        if (k === 'schach-prog' && cur && cur.v && e.v) {
+          const curWins = cur.t > e.t, base = curWins ? cur.v : e.v, m = curWins ? progMerge(e.v, cur.v) : progMerge(cur.v, e.v);
+          if (m !== base) { rec.keys[k] = { v: m, t: Math.max(Date.now(), cur.t + 1, e.t + 1) }; newer[k] = rec.keys[k]; changed = true; continue; }
+        }
         if (cur && cur.t > e.t) { newer[k] = cur; continue; }
         rec.keys[k] = { v: e.v, t: e.t }; changed = true;
       }
@@ -475,6 +535,35 @@ async function api(req, res, url) {
       u.dirty = true; await writeNow(u);
       console.log('Passwort zurückgesetzt für', tn);
       send(res, 200, { ok: true, u: rec.shown || tn });
+    });
+  }
+
+  // Owner holt verlorenen Rätsel-Fortschritt aus dem GitHub-Verlauf des Kontos zurück
+  if (p === '/api/admin/restoreprog' && req.method === 'POST') {
+    const b = await readJSON(req, 4096);
+    const fid = String(b.fid || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!ID_RE.test(fid)) return send(res, 400, { err: 'fid', msg: 'Ungültiger Freundes-Code.' });
+    let ok = false;
+    await withUser((u, rec) => { ok = fidOfRec(rec) === TITLE_ONLY.owner; if (!ok) send(res, 403, { err: 'forbidden', msg: 'Nur der Owner darf das.' }); });
+    if (!ok) return;
+    const ix = await idxGet(fid), tn = ix && ix.u;
+    if (!tn) return send(res, 404, { err: 'none', msg: 'Zu diesem Code gibt es kein Konto.' });
+    let now = null;
+    await lock(tn, async u => { const rec = await load(u); now = rec && rec.keys && rec.keys['schach-prog'] ? rec.keys['schach-prog'].v : {}; });
+    let found;
+    try { found = await progFromHistory(userPath(tn), pzScore(now)); }
+    catch (e) { console.log('Verlauf:', e.message); return send(res, 502, { err: 'gh', msg: 'Der Verlauf konnte nicht gelesen werden. Versuch es gleich nochmal.' }); }
+    if (!found) return send(res, 200, { ok: true, none: true, before: pzSum(now), path: pzPath(now) });
+    return lock(tn, async u => {
+      const rec = await load(u);
+      if (!rec) return send(res, 404, { err: 'none', msg: 'Zu diesem Code gibt es kein Konto.' });
+      rec.keys = rec.keys || {};
+      const cur = rec.keys['schach-prog'], cv = cur && cur.v || {}, m = progMerge(found, cv);
+      rec.keys['schach-prog'] = { v: m, t: Math.max(Date.now(), (cur && cur.t || 0) + 1) };
+      u.dirty = true; await writeNow(u);
+      const f2 = fidOfRec(rec); if (f2) statsPublish(f2, tn, rec);
+      console.log('Rätsel-Fortschritt wiederhergestellt für', tn, pzPath(cv), '->', pzPath(m));
+      send(res, 200, { ok: true, before: pzPath(cv), path: pzPath(m), sum: pzSum(m) });
     });
   }
 
