@@ -199,7 +199,7 @@ const nameOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile
 const avOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; const a = p && p.av; if (!a) return null; if (a.t === 'em') return { t: 'em', e: String(a.e || '').slice(0, 8), c: String(a.c || '').slice(0, 7) }; if (a.t === 'p' && Number.isInteger(a.i) && a.i >= 0 && a.i < 64) return { t: 'p', i: a.i, c: /^#[0-9a-fA-F]{6}$/.test(a.c || '') ? a.c : '#5b6b8a' }; return null; };
 const TITLE_KEYS = new Set(['freund', 'raetsel', 'jaeger', 'meister', 'elf', 'legende', 'owner', 'brilliant']);
 const TITLE_ONLY = { owner: 'A5BY8RCZ', brilliant: 'WFNSG6PM' };
-const titleOfRec = (rec, fid) => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; if (!p || typeof p.title !== 'string') return null; const t = p.title; if (t === '') return ''; if (!TITLE_KEYS.has(t)) return null; if (TITLE_ONLY[t] && TITLE_ONLY[t] !== fid) return null; return t; };
+const titleOfRec = (rec, fid) => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; if (!p || typeof p.title !== 'string') return null; const t = p.title; if (t === '') return ''; if (t.startsWith('g:')) return GT && fid && GT[fid] && GT[fid] === t.slice(2) ? t : null; if (!TITLE_KEYS.has(t)) return null; if (TITLE_ONLY[t] && TITLE_ONLY[t] !== fid) return null; return t; };
 
 // Index pro Freundes-Code: welches Konto, welche Fernpartien/Turniere, Push-Abos
 async function idxUpdate(fid, fn) {
@@ -225,6 +225,20 @@ async function bansSave(fn) {
   return docLock(BANS_PATH, async d => { await loadDoc(d); d.obj = d.obj || {}; fn(d.obj); for (const [k, v] of Object.entries(d.obj)) if (!banActive(v)) delete d.obj[k]; BANS = d.obj; d.dirty = true; await writeDoc(d, 'Sperren'); });
 }
 
+
+// ---------- Vom Owner vergebene Titel (titles.json: { FID: 'Titel' }) ----------
+const GT_PATH = 'titles.json';
+let GT = null;
+async function gtLoad() { if (GT) return GT; GT = (await docLock(GT_PATH, d => loadDoc(d))) || {}; return GT; }
+const gtClean = t => String(t || '').replace(/[\u0000-\u001f<>"&]/g, '').replace(/\s+/g, ' ').trim().slice(0, 24);
+
+// ---------- Zuletzt online (seen.json: { FID: Zeitpunkt }) ----------
+const SEEN_PATH = 'seen.json';
+function seenMark(fid) {
+  if (!ID_RE.test(fid)) return;
+  docLock(SEEN_PATH, async d => { const o = (await loadDoc(d)) || {}; o[fid] = Date.now(); d.obj = o; saveSoon(d, 60000); }).catch(e => console.log('Zuletzt online:', e.message));
+}
+async function seenOf(fid) { try { const o = await docLock(SEEN_PATH, d => loadDoc(d)); return o && num(o[fid]) || 0; } catch (e) { return 0; } }
 
 // ---------- Öffentliche Profile & weltweite Rangliste ----------
 const LB_PATH = 'lb.json';
@@ -461,8 +475,11 @@ async function api(req, res, url) {
     if (!o || !o.u) return send(res, 404, { err: 'noprof', msg: 'Dieser Spieler hat noch kein Konto.' });
     let rank = null;
     try { if (!LB_HIDDEN.has(pm[1])) { const lb = await docLock(LB_PATH, d => loadDoc(d)); const i = (lb && lb.list || []).filter(x => !LB_HIDDEN.has(x.f)).findIndex(x => x.f === pm[1]); if (i >= 0) rank = i + 1; } } catch (e) {}
-    return send(res, 200, { ok: true, p: { fid: pm[1], name: o.name || 'Spieler', av: o.av || null, ti: o.ti == null ? null : o.ti, st: o.st || null, eh: o.eh || [], rank, since: o.stT || null } });
+    const onl = clients.has(pm[1]), ls = onl ? Date.now() : await seenOf(pm[1]);
+    return send(res, 200, { ok: true, p: { fid: pm[1], name: o.name || 'Spieler', av: o.av || null, ti: o.ti == null ? null : o.ti, st: o.st || null, eh: o.eh || [], rank, since: o.stT || null, on: onl, ls: ls || null } });
   }
+  // vom Owner vergebene Titel (damit jeder sie richtig anzeigt)
+  if (p === '/api/titles' && req.method === 'GET') { return send(res, 200, { ok: true, t: await gtLoad() }); }
   // weltweite Rangliste
   if (p === '/api/lb' && req.method === 'GET') {
     const lb = await docLock(LB_PATH, d => loadDoc(d));
@@ -535,6 +552,33 @@ async function api(req, res, url) {
       u.dirty = true; await writeNow(u);
       console.log('Passwort zurückgesetzt für', tn);
       send(res, 200, { ok: true, u: rec.shown || tn });
+    });
+  }
+
+  // Owner gibt einem Spieler einen eigenen Titel (leer = wegnehmen)
+  if (p === '/api/admin/title' && req.method === 'POST') {
+    const b = await readJSON(req, 4096);
+    const fid = String(b.fid || '').toUpperCase().replace(/[^A-Z0-9]/g, ''), t = gtClean(b.t);
+    if (!ID_RE.test(fid)) return send(res, 400, { err: 'fid', msg: 'Ungültiger Freundes-Code.' });
+    let ok = false;
+    await withUser((u, rec) => { ok = fidOfRec(rec) === TITLE_ONLY.owner; if (!ok) send(res, 403, { err: 'forbidden', msg: 'Nur der Owner darf Titel vergeben.' }); });
+    if (!ok) return;
+    const ix = await idxGet(fid), tn = ix && ix.u;
+    if (!tn) return send(res, 404, { err: 'none', msg: 'Zu diesem Code gibt es kein Konto.' });
+    await gtLoad();
+    await docLock(GT_PATH, async d => { const o = (await loadDoc(d)) || {}; if (t) o[fid] = t; else delete o[fid]; GT = o; d.obj = o; d.dirty = true; await writeDoc(d, 'Titel'); });
+    return lock(tn, async u => {
+      const rec = await load(u);
+      if (rec) {
+        rec.keys = rec.keys || {};
+        const cur = rec.keys['schach-profile'], pv = Object.assign({}, cur && cur.v || {});
+        if (t) { pv.title = 'g:' + t; pv.gtSeen = t; } else if (typeof pv.title === 'string' && pv.title.startsWith('g:')) pv.title = '';
+        rec.keys['schach-profile'] = { v: pv, t: Math.max(Date.now(), (cur && cur.t || 0) + 1) };
+        u.dirty = true; await writeNow(u);
+        statsPublish(fid, tn, rec);
+      }
+      console.log('Titel', t ? 'vergeben' : 'entfernt', fid, t);
+      send(res, 200, { ok: true, t });
     });
   }
 
@@ -956,7 +1000,7 @@ server.on('upgrade', (req, sock) => {
   if (!set) { set = new Set(); clients.set(id, set); }
   if (set.size >= 6) closeConn([...set][0]);   // höchstens 6 Geräte gleichzeitig
   set.add(c);
-  if (first) notify(id, true);
+  if (first) { notify(id, true); seenMark(id); }
 
   banOf(id).then(b => { if (b && !c.closed) { c.banned = true; sendJSON(c, Object.assign({ t: 'banned' }, banPub(b))); setTimeout(() => closeConn(c), 400); } });
   sock.on('data', d => {
@@ -1044,7 +1088,7 @@ function gone(c) {
   const set = clients.get(c.id);
   if (!set || !set.has(c)) return;
   set.delete(c);
-  if (!set.size) { clients.delete(c.id); notify(c.id, false); }
+  if (!set.size) { clients.delete(c.id); notify(c.id, false); seenMark(c.id); }
 }
 
 // tote Verbindungen aufräumen
@@ -1059,4 +1103,5 @@ setInterval(() => {
 // beim Herunterfahren (Render schläft ein) noch offene Änderungen speichern
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { flushAll().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 8000); });
 
+if (STORE_OK) setTimeout(() => gtLoad().catch(e => console.log('Titel laden:', e.message)), 500);
 server.listen(PORT, () => console.log('Schach-Server läuft auf Port ' + PORT + (STORE_OK ? ' · Konten-Speicher: ' + GH_REPO : ' · Konten: noch nicht eingerichtet')));
