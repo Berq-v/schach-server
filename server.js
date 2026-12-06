@@ -478,6 +478,13 @@ async function api(req, res, url) {
     const onl = clients.has(pm[1]), ls = onl ? Date.now() : await seenOf(pm[1]);
     return send(res, 200, { ok: true, p: { fid: pm[1], name: o.name || 'Spieler', av: o.av || null, ti: o.ti == null ? null : o.ti, st: o.st || null, eh: o.eh || [], rank, since: o.stT || null, on: onl, ls: ls || null } });
   }
+  // Zuletzt online für mehrere Spieler (Freundesliste)
+  if (p === '/api/seen' && req.method === 'GET') {
+    const ids = String(url.searchParams.get('f') || '').toUpperCase().split(',').map(x => x.replace(/[^A-Z0-9]/g, '')).filter(x => ID_RE.test(x)).slice(0, 200);
+    let o = {}; try { o = (await docLock(SEEN_PATH, d => loadDoc(d))) || {}; } catch (e) {}
+    const out = {}; for (const id of ids) { if (clients.has(id)) out[id] = Date.now(); else if (num(o[id])) out[id] = num(o[id]); }
+    return send(res, 200, { ok: true, s: out });
+  }
   // vom Owner vergebene Titel (damit jeder sie richtig anzeigt)
   if (p === '/api/titles' && req.method === 'GET') { return send(res, 200, { ok: true, t: await gtLoad() }); }
   // weltweite Rangliste
