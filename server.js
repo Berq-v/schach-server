@@ -197,7 +197,7 @@ const writeNow = d => writeDoc(d, 'Konto');
 const fidOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; return p && typeof p.fid === 'string' && ID_RE.test(p.fid) ? p.fid : null; };
 const nameOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; return String(p && p.name || rec.shown || rec.u || 'Spieler').slice(0, 18); };
 const avOfRec = rec => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; const a = p && p.av; if (!a) return null; if (a.t === 'em') return { t: 'em', e: String(a.e || '').slice(0, 8), c: String(a.c || '').slice(0, 7) }; if (a.t === 'p' && Number.isInteger(a.i) && a.i >= 0 && a.i < 64) return { t: 'p', i: a.i, c: /^#[0-9a-fA-F]{6}$/.test(a.c || '') ? a.c : '#5b6b8a' }; return null; };
-const TITLE_KEYS = new Set(['freund', 'raetsel', 'jaeger', 'meister', 'elf', 'legende', 'owner', 'brilliant']);
+const TITLE_KEYS = new Set(['freund', 'raetsel', 'jaeger', 'meister', 'elf', 'legende', 'owner', 'brilliant', 'turm', 'kuenstler']);
 const TITLE_ONLY = { owner: 'A5BY8RCZ', brilliant: 'WFNSG6PM' };
 const titleOfRec = (rec, fid) => { const p = rec && rec.keys && rec.keys['schach-profile'] && rec.keys['schach-profile'].v; if (!p || typeof p.title !== 'string') return null; const t = p.title; if (t === '') return ''; if (t.startsWith('g:')) return GT && fid && GT[fid] && GT[fid] === t.slice(2) ? t : null; if (!TITLE_KEYS.has(t)) return null; if (TITLE_ONLY[t] && TITLE_ONLY[t] !== fid) return null; return t; };
 
